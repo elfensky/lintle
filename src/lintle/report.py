@@ -16,9 +16,10 @@ from lintle.diagnostics import RULES, Diagnostic, RepairTier, RuleID
 def utc_stamp() -> str:
     """Return the current UTC time as an ISO 8601 string (``%Y-%m-%dT%H:%M:%SZ``).
 
-    Shared by ``format_run_report`` and ``report_writers._render_header`` so
-    the timestamp format is defined once. Resume's compact filename stamp
-    (``%Y%m%dT%H%M%SZ``) is intentionally different and lives in resume.py.
+    Read once at the run's edge (``clean_run.run``) and injected into every renderer
+    that carries a stamp, so the timestamp format is defined once. Resume's
+    compact filename stamp (``%Y%m%dT%H%M%SZ``) is intentionally different and
+    lives in resume.py.
     """
     return datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -183,7 +184,7 @@ class FileStats:
     # ``Path(src_path).stat().st_size`` respectively. ``elapsed_seconds`` is the
     # worker's wall-clock duration on this file — NEVER summed across
     # workers to derive a corpus total (use the parent's wall-clock
-    # captured in ``cli.main`` for that).
+    # captured in ``clean_run.run`` for that).
     elapsed_seconds: float = 0.0
     bytes: int = 0
     paired_records: int = 0
@@ -338,7 +339,7 @@ def build_run_envelope(
     The shape is locked in ``ARCHITECTURE.md`` §6 (Outputs & machine-readable
     contracts): a single object with ``schema_version``, ``run``,
     ``environment``, ``summary``, and ``files``. ``run.elapsed_seconds`` is the
-    parent-process wall-clock duration captured by ``cli.main`` — independent
+    parent-process wall-clock duration captured by ``clean_run.run`` — independent
     of per-file worker durations in ``files[i].elapsed_seconds``, which the
     consumer must NOT sum to derive a corpus total. ``environment`` is a strict
     allowlist (tool + Python version only); no env vars, paths, or hostnames
@@ -434,6 +435,7 @@ def format_run_report(
     all_stats: list[FileStats],
     top_n: int | None = 100,
     failed_files: list[tuple[str, str]] | None = None,
+    generated_at: str | None = None,
 ) -> str:
     """Render a Markdown report aggregating every processed file.
 
@@ -449,10 +451,12 @@ def format_run_report(
     present. When ``failed_files`` is non-empty, a ``## Failures`` section
     lists each file that could not be processed alongside its error string —
     omitted entirely on a clean run so a zero-failure report.md is unchanged.
+    ``generated_at`` is the run-start stamp injected from the edge (issue #223);
+    when None (direct/test calls) the clock is read here as a fallback.
     """
     if failed_files is None:
         failed_files = []
-    timestamp = utc_stamp()
+    timestamp = generated_at or utc_stamp()
     totals = report_aggregation.aggregate(all_stats)
     paired = totals.paired
     orphans = totals.orphans
@@ -555,14 +559,19 @@ def write_run_report(
     path: str,
     all_stats: list[FileStats],
     failed_files: list[tuple[str, str]] | None = None,
+    generated_at: str | None = None,
 ) -> None:
     """Write the Markdown run report (``format_run_report``) to ``path``,
     atomically and durably via tmp + :func:`fsutil.durable_replace` (issue #58).
-    ``failed_files`` is forwarded to :func:`format_run_report` so the
+    ``failed_files`` and ``generated_at`` (the injected run-start stamp,
+    issue #223) are forwarded to :func:`format_run_report` so the
     ``## Failures`` section appears when any input files could not be processed.
     """
     fsutil.durable_write_text(
-        path, format_run_report(all_stats, failed_files=failed_files)
+        path,
+        format_run_report(
+            all_stats, failed_files=failed_files, generated_at=generated_at
+        ),
     )
 
 

@@ -707,7 +707,7 @@ class TestImportGuard:
 
     def test_clean_path_closure_never_imports_sgp4_or_verify(self):
         src = Path(lintle.__file__).parent
-        seeds = {"cli", "pipeline", "repair", "tle"}
+        seeds = {"cli", "clean_run", "pipeline", "repair", "tle"}
         seen: set[str] = set()
         frontier = set(seeds)
         while frontier:
@@ -775,6 +775,16 @@ class TestImportGuard:
             assert "sgp4" not in imports, (
                 f"verify.{mod_path.stem} imports sgp4 directly"
             )
+
+    def test_checkpoint_write_side_stays_behind_the_session(self):
+        """Issue #227: ``worker_pool`` commits a finished file through the
+        injected ``CheckpointSession``, so it imports neither ``resume`` nor
+        ``report``; ``resume`` takes the summary builder at ``open()`` and so
+        never imports ``report``."""
+        src = Path(lintle.__file__).parent
+        pool = self._module_level_imports(src / "worker_pool.py")
+        assert not pool & {"resume", "report"}, pool
+        assert "report" not in self._module_level_imports(src / "resume.py")
 
     def test_epoch_leaf_is_stdlib_only(self):
         """``lintle.epoch`` is the single definition of a record's moment in

@@ -1,6 +1,6 @@
 [project]
 name = "lintle"
-version = "0.14.1"
+version = "0.14.2"
 description = "Validate and clean Two-Line Element (TLE) satellite-tracking files"
 readme = "README.md"
 requires-python = ">=3.14"
@@ -47,7 +47,7 @@ dev = [
     "pytest>=9.0,<10",
     "pytest-cov>=7.1,<8",
     "pytest-xdist>=3,<4",
-    "ruff>=0.15,<0.17",
+    "ruff>=0.17,<0.18",
 ]
 
 [build-system]
@@ -73,8 +73,9 @@ src = ["src"]
 # dated, explicitly-unmaintained point-in-time records (see CLAUDE.md); their
 # snippets document what the code looked like THEN, so reformatting them
 # rewrites history rather than tidying it. ARCHITECTURE.md, README.md and
-# CONTRIBUTING.md sit at the root and stay in scope.
-extend-exclude = ["docs/"]
+# CONTRIBUTING.md sit at the root and stay in scope. `.planning/` (GSD) is the
+# same kind of record: plans, research and the codebase map quote code as it was.
+extend-exclude = ["docs/", ".planning/"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]

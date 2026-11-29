@@ -5,6 +5,7 @@ import json
 import os
 import signal
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -12,8 +13,12 @@ from lintle import (
     BROKEN_DIRNAME,
     CLEANED_DIRNAME,
     REPORT_DIRNAME,
+    clean_run,
     cli,
     explain,
+    report,
+    resume,
+    run_planning,
     worker_pool,
 )
 
@@ -134,7 +139,7 @@ class TestCheckPaths:
         # authoritative answer is whatever the worker's open() returns.
         f = tmp_path / "readable.txt"
         f.write_text("x")
-        monkeypatch.setattr(cli.os, "access", lambda _p, _m: False)
+        monkeypatch.setattr(clean_run.os, "access", lambda _p, _m: False)
         assert cli.input_path_error(str(f), using_default=False) is None
 
 
@@ -165,6 +170,26 @@ class TestMain:
         # nothing was quarantined, so downstream sees a stable artifact.
         assert (out / REPORT_DIRNAME / "broken-noradids.ndjson").read_bytes() == b""
 
+    def test_report_md_carries_the_report_json_run_stamp(
+        self, tmp_path, monkeypatch, line1, line2
+    ):
+        # Issue #223: the clock is read once at the edge and injected, so
+        # report.md and report.json carry the identical stamp. Every clock read
+        # returns a new value, so a second read anywhere would show as a mismatch.
+        stamps = iter(f"2001-01-01T00:00:{s:02d}Z" for s in range(60))
+        monkeypatch.setattr(report, "utc_stamp", lambda: next(stamps))
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "tle2099.txt").write_bytes((line1 + "\n" + line2 + "\n").encode("ascii"))
+        out = tmp_path / "out"
+
+        assert cli.main(["clean", str(src), "--out-dir", str(out), "--jobs", "1"]) == 0
+
+        rdir = out / REPORT_DIRNAME
+        stamp = json.loads((rdir / "report.json").read_text())["run"]["timestamp"]
+        assert stamp == "2001-01-01T00:00:00Z"
+        assert f"- Generated: {stamp}\n" in (rdir / "report.md").read_text()
+
     def test_main_routes_default_jobs_through_resolve_jobs(
         self, tmp_path, monkeypatch, line1, line2
     ):
@@ -182,7 +207,7 @@ class TestMain:
             seen["n_files"] = n_files
             return real(explicit, cpu_count, n_files)
 
-        monkeypatch.setattr(cli, "resolve_jobs", spy)
+        monkeypatch.setattr(clean_run, "resolve_jobs", spy)
         rc = cli.main(["clean", str(src), "--out-dir", str(out)])
 
         assert rc == 0
@@ -450,7 +475,7 @@ class TestMain:
         class _Usage:
             free = 1  # far below the doubled input size
 
-        monkeypatch.setattr(cli.shutil, "disk_usage", lambda _path: _Usage())
+        monkeypatch.setattr(run_planning.shutil, "disk_usage", lambda _path: _Usage())
         rc = cli.main(["clean", str(src), "--out-dir", str(out), "--jobs", "1"])
         assert rc == 2
 
@@ -472,7 +497,7 @@ class TestMain:
             # ceiling. Sits squarely in the borderline band.
             free = int(input_size * 2.25)
 
-        monkeypatch.setattr(cli.shutil, "disk_usage", lambda _path: _Usage())
+        monkeypatch.setattr(run_planning.shutil, "disk_usage", lambda _path: _Usage())
         rc = cli.main(["clean", str(src), "--out-dir", str(out), "--jobs", "1"])
 
         assert rc == 0
@@ -635,7 +660,9 @@ class TestParentSideExceptionHandling:
         def _boom(out_dir, checkpoint):
             raise OSError("simulated ENOSPC")
 
-        monkeypatch.setattr(worker_pool.resume, "write_checkpoint", _boom)
+        # CheckpointSession.record looks write_checkpoint up on the resume module
+        # at call time, so patching it there intercepts the per-file write.
+        monkeypatch.setattr(resume, "write_checkpoint", _boom)
         original_sigint = signal.getsignal(signal.SIGINT)
         try:
             rc = cli.main(["clean", str(src), "--out-dir", str(out), "--jobs", "1"])
@@ -658,7 +685,7 @@ class TestParentSideExceptionHandling:
         def _boom(out_dir, checkpoint):
             raise OSError("simulated ENOSPC")
 
-        monkeypatch.setattr(worker_pool.resume, "write_checkpoint", _boom)
+        monkeypatch.setattr(resume, "write_checkpoint", _boom)
         original_sigint = signal.getsignal(signal.SIGINT)
         try:
             cli.main(["clean", str(src), "--out-dir", str(out), "--jobs", "1"])
@@ -1211,6 +1238,26 @@ class TestConfigPathPrecedence:
 
     def test_explicit_empty_source_is_still_explicit(self):
         assert self._resolved(["verify", "/out", "--source", ""]).source == ""
+
+    def test_explicit_empty_dest_is_still_explicit(self, tmp_path, monkeypatch):
+        # `--dest ""` resolved dest by truthiness (`args.dest or …`) but the
+        # README rule by identity (`args.dest is None`) — so an explicit empty
+        # dest wrote into the default 06-extract WITHOUT its README. Both must
+        # test `is None`, per the module's own identity-not-truthiness rule.
+        seen = {}
+
+        def _capture(out_dir, norad_ids, dest, write_readme):
+            seen.update(dest=dest, write_readme=write_readme)
+            return 0
+
+        monkeypatch.setattr("lintle.extract.run", _capture)
+        # Nonexistent out-dir: _locked_postrun skips the lock, run() is stubbed.
+        out = str(tmp_path / "missing")
+        assert cli.main(["extract", "5", "--out-dir", out, "--dest", ""]) == 0
+        assert seen == {"dest": "", "write_readme": False}
+        assert cli.main(["extract", "5", "--out-dir", out]) == 0
+        assert seen["dest"] == str(Path(out) / cli.EXTRACT_DIRNAME)
+        assert seen["write_readme"] is True
 
     def test_verify_source_falls_back_like_out_dir(self):
         args = self._resolved(["verify"])

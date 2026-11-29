@@ -54,25 +54,27 @@ All package code lives under `src/lintle/`. Module dependencies flow one way, so
 structurally impossible.
 
 ```
-cli.py ──▶ pipeline.py ──▶ repair.py ──▶ tle.py
-  │             │
-  │             ├──▶ report.py ──▶ report_aggregation.py
-  │             └──▶ report_writers.py ──┘ (imports report.py one-way)
+cli.py ──▶ clean_run.py ──▶ pipeline.py ──▶ repair.py ──▶ tle.py
+  │            │                 │
+  │            │                 ├──▶ report.py ──▶ report_aggregation.py
+  │            │                 └──▶ report_writers.py ──┘ (imports report.py one-way)
+  │            │
+  │            ├──▶ cli_progress.py  (rich live progress + roster; → pipeline's progress messages, summary's shared formatters)
+  │            ├──▶ resume.py        (single-run checkpoint: CheckpointSession write side + run-stamp/output-size helpers; → __version__, chunking, fsutil, stem, naming-constants)
+  │            ├──▶ run_planning.py  (disk-space guard + output scrub + resume/fresh-run decision; CleanConfig + RunPlan; → fsutil, report, resume, term)
+  │            ├──▶ worker_pool.py   (process-pool dispatch + progress collection; records each file on the injected CheckpointSession; → pipeline, cli_progress, process_control, run_planning, term + stdlib futures/mp/signal)
+  │            ├──▶ output_artifacts.py (clean-run report.md/json + NDJSON/JSONL finalization; → report, report_writers, cli_progress, term)
+  │            ├──▶ summary.py       (phase-3 per-file results table + aggregate panel for the run's end; → term)
+  │            ├──▶ thresholds.py    (--max-quarantined parsing + quality-gate exit policy; pure, no internal deps)
+  │            └──▶ process_control.py (worker SIGINT setup + fast pool termination; → term; also used by worker_pool and cli's Ctrl-C backstop)
   │
-  ├──▶ cli_progress.py  (rich live progress + roster; → pipeline's progress messages, summary's shared formatters)
-  ├──▶ resume.py        (single-run checkpoint + run-stamp/output-size helpers; → __version__, fsutil, stem, naming-constants)
-  ├──▶ run_planning.py  (disk-space guard + output scrub + resume/fresh-run decision; CleanConfig + RunPlan; → fsutil, report, resume, term)
-  ├──▶ worker_pool.py   (process-pool dispatch + progress collection; → pipeline, cli_progress, process_control, report, resume, run_planning, term + stdlib futures/mp/signal)
-  ├──▶ output_artifacts.py (clean-run report.md/json + NDJSON/JSONL finalization; → report, report_writers, cli_progress, term)
-  ├──▶ thresholds.py    (--max-quarantined parsing + quality-gate exit policy; pure, no internal deps)
-  ├──▶ process_control.py (worker SIGINT setup + fast pool termination; → term; also used by worker_pool)
   ├──▶ diff.py          (read-only consumer of report.jsonl)
   ├──▶ explain.py ──▶ explain_examples.py
   ├──▶ summary.py       (aggregate-panel renderer + read-only `lintle report` over report.json; → term)
   ├──▶ term.py          (stderr+stdout rich Consoles + error/warning/note/prompt + is_interactive/prompt_yes_no)
   ├──▶ verify/          (`lintle verify` auditor — own package; → tle, repair, term; cli edge lazy, never in the clean path)
   ├──▶ dedup.py ──▶ verify/, history.py  (`lintle dedup` — latest-re-issue import list + per-satellite manifest; → verify.{checks,grouping,records}, history, chunking, fsutil, term; cli edge lazy)
-  ├──▶ extract.py ──▶ dedup.py, verify/, history.py  (`lintle extract` — per-satellite TLE history; → dedup naming constants, verify.{checks,records}, history, chunking, fsutil, term; cli edge lazy)
+  ├──▶ extract.py ──▶ dedup.py, verify/, history.py  (`lintle extract` — per-satellite TLE history; → dedup naming constants, verify.{checks,records}, history, tle (RECORD_BYTES), chunking, fsutil, term; cli edge lazy)
   └──▶ wizard.py ──▶ config.py   (no-subcommand TTY menu; cli.main is injected — wizard never imports cli)
 
 verify/   (lintle verify — Increment-1 core + opt-in --orbit physics pass; cli ──▶ verify, never the reverse)
@@ -90,23 +92,23 @@ epoch.py     stdlib-only leaf (#199) — THE definition of a record's moment in 
              (day 366.x non-leap → next January, day 0.x → prior December), so key
              order ≡ instant order and equal instants get bit-equal keys
 history.py   pure history-reduction leaf — HistoryStats/Gap + analyze_epochs (gap/median
-             math), lifted out of extract._analyze so extract and dedup share one
+             math) + stats_row (the shared manifest/sidecar keys), lifted out of extract._analyze so extract and dedup share one
              definition; no I/O, no sgp4; imports only stdlib + lintle.epoch
              (re-exporting its epoch_dt/iso for extract/dedup)
 ```
 
 | Module | Owns |
 |--------|------|
-| `tle.py` | The validator: column layout, mod-10 checksum, semantic ranges, record pairing. The single definition of "perfect." Pure functions, no I/O. |
+| `tle.py` | The validator: column layout, mod-10 checksum, semantic ranges, record pairing. The single definition of "perfect." Also the home of `RECORD_BYTES = 2 * (LINE_LENGTH + 1)` (140): the on-disk framing of a validated-perfect record, which `verify/scan` (progress math) and `extract` (binary search, chunk guard) both import. Pure functions, no I/O. |
 | `repair.py` | Speculative fixes, each confirmed by `tle.py` before commit; the `Accepted` / `Quarantined` record outcomes. Pure functions. |
 | `pipeline.py` | Streams a file in binary, pairs `1 `/`2 ` lines into records, routes each to clean output or quarantine. Owns the per-file `process_file` worker entry. |
 | `report.py` | `FileStats` and its sibling dataclasses, the `summary_dict` / `build_run_envelope` JSON shapes, and the Markdown `report.md` / JSON `report.json` writers. `render_run_json` is the single serialization of the run envelope — indent 2, **insertion order** (authored, read top-down; deliberately *not* `fsutil.json_document`'s sorted house style) — and both the persisted `report.json` and `--report json`'s stdout go through it, so their being byte-identical twins is structural. |
 | `report_aggregation.py` | Pure corpus aggregation helpers for run totals and per-NORAD rollups consumed by `report.py`. |
 | `report_writers.py` | Structured-file writers leaf: the `.broken.txt` sidecar (`BrokenFileWriter`), the `report.jsonl` findings shards (`JsonlFindingsWriter`), the `QuarantineSink` (bounded sample + streaming), `broken-noradids.ndjson`, and shard concatenation. Imports `report.py` one-way. |
 | `output_artifacts.py` | End-of-clean-run finalization for `report.md`, the machine-readable `report.json`, `broken-noradids.ndjson`, and corpus-wide `report.jsonl` — all committed in one place. |
-| `resume.py` | The single-run `.clean-state.json` checkpoint for `clean --resume`: input fingerprinting, checkpoint build/load, the resume-decision matrix, the run-start timestamp, per-file output-size capture, and the typed `CompletedEntry` dataclass (issue #118). Imports only `__version__`, `fsutil`, and `stem`/naming-constants — an actual leaf: `CompletedEntry`'s `summary`/`outputs` dicts are built by its caller (worker_pool), so resume never imports `report`. |
-| `run_planning.py` | Clean-run preflight: disk-space policy, resume classification, fresh-run output scrubbing, and the resolved `RunPlan` (slots=True). Also owns `CleanConfig` (issue #121) — the typed `clean`-command configuration snapshot built once in `cli.main` and passed to both leaf functions instead of a raw argparse `Namespace`. Imports `fsutil`, `report`, `resume`, `term`. |
-| `worker_pool.py` | Process-pool dispatch, progress collection, per-file failure handling, checkpoint updates via `resume.CompletedEntry.from_stats` (issue #118), and interrupt shutdown. Now imports `run_planning` for the `CleanConfig` type (one-way, no cycle). |
+| `resume.py` | The single-run `.clean-state.json` checkpoint for `clean --resume`: input fingerprinting, checkpoint build/load, the resume-decision matrix, the run-start timestamp, per-file output-size capture, the typed `CompletedEntry` dataclass (issue #118), and `CheckpointSession` (issue #227) — the one owner of the checkpoint write side: `open` binds the run identity, `record(path, stats)` builds the entry, folds it into `completed` and durably rewrites the checkpoint, `delete` removes it after a fully successful run. Imports only `__version__`, `chunking`, `fsutil`, and `stem`/naming-constants — an actual leaf: the stats→summary builder is a callable injected at `open` (`clean_run` passes `report.summary_dict`), so resume never imports `report`. |
+| `run_planning.py` | Clean-run preflight: disk-space policy, resume classification, fresh-run output scrubbing, and the resolved `RunPlan` (slots=True). Also owns `CleanConfig` (issue #121) — the typed `clean`-command configuration snapshot built once in `clean_run.run` and passed to both leaf functions instead of a raw argparse `Namespace`. Imports `fsutil`, `report`, `resume`, `term`. |
+| `worker_pool.py` | Process-pool dispatch, progress collection, per-file failure handling, one `session.record(path, stats)` checkpoint call per completed file on the `resume.CheckpointSession` that `clean_run` passes in (issue #227), and interrupt shutdown. Imports neither `resume` nor `report`; imports `run_planning` for the `CleanConfig`/`RunPlan` types (one-way, no cycle). |
 | `fsutil.py` | `durable_replace` (the one atomic+fsync commit path), `durable_write_text`, the JSON seam (`JsonReadError` / `parse_json_object` / `read_json` / `read_json_or_none` — one parse-and-shape policy, two failure styles: `read_json` lets `OSError` through because "absent" and "corrupt" carry different advice, `read_json_or_none` collapses both; and `json_document`, the house pretty-doc — indent 2, sorted keys, ASCII-escaped — behind `05-dedup/summary.json`, `04-verify/summary.json`, and `extract`'s `<id>.json`), `write_step_readme` (the one spelling of "this output directory describes itself" — used by the `clean` root and step dirs, `verify`, `dedup`, and `extract`), and `out_dir_lock` (the advisory-flock out-dir lock). Stdlib only. |
 | `chunking.py` | Fixed-count output chunking: `ChunkedWriter` splits every record/line output stream into `<stem>.NNNNN.<suffix>` chunks of `--chunk-records` units (default 1,000,000), committing each chunk via `durable_replace` the instant it fills and scrubbing a stem's prior set on first open (invariant 5); `ChunkedReader` reassembles a stem's set in index order as one logical stream. Concatenating a set == the pre-chunking single file. Stdlib-only leaf; imports only `fsutil`; never `sgp4`. Depended on by `pipeline`, `report_writers`, `resume`, `verify/records`, `verify/report`, `dedup`, and `diff`. |
 | `diff.py` | Read-only: per-rule delta between two runs' `report.jsonl` (`lintle diff`). |
@@ -116,15 +118,16 @@ history.py   pure history-reduction leaf — HistoryStats/Gap + analyze_epochs (
 | `categories.py` | `FixClass` enum + `FixSpec` registry — the repair taxonomy. Pure data. |
 | `explain_examples.py` | Validator-verified examples + citations backing `explain`. Pure data. |
 | `thresholds.py` | Pure `--max-quarantined` parsing and quarantine-threshold exit-code policy. |
-| `process_control.py` | Signal/worker shutdown helpers (SIGINT setup, fast pool termination, cancel/exit-code) used by `cli.py` and `worker_pool.py`. |
+| `process_control.py` | Signal/worker shutdown helpers (SIGINT setup, fast pool termination, cancel/exit-code) used by `clean_run.py`, `worker_pool.py`, and `cli.py`'s Ctrl-C backstop. |
 | `term.py` | Two shared `rich` Consoles — `stderr_console` for status/errors, `stdout_console` for the `report` result view — the `error:` / `warning:` / `note` / `prompt` emitters, and the `is_interactive` / `prompt_yes_no` stdin helpers. |
-| `cli.py` | argparse, globbing, and top-level `clean` orchestration: delegates preflight to `run_planning`, dispatch to `worker_pool`, signal/shutdown to `process_control`, the quality-gate exit policy to `thresholds`, run finalization to `output_artifacts`, and the aggregate panel / `report` render to `summary`; owns the resulting process exit code. |
+| `clean_run.py` | The `clean` orchestration behind `run(args) -> int`: input discovery and the clean argument checks, the out-dir lock, preflight via `run_planning`, dispatch via `worker_pool` (opening the run's `resume.CheckpointSession` with `report.summary_dict` injected, and passing it in), finalization via `output_artifacts` and `summary`, and the success-only teardown of the checkpoint (`session.delete()`) and `.shards` together. Owns `join_exit_code`, the pure join of the five exit-code sources (plan verdict → operational error → interrupt → failed file → `thresholds` quality gate). Imported only by `cli`. |
+| `cli.py` | argparse, stored-config path precedence, the no-subcommand wizard launch, and subcommand dispatch: `clean` goes to `clean_run.run`; the read-only and post-run commands (`diff`, `explain`, `report`, `verify`, `dedup`, `extract`) dispatch from here, the last three under `_locked_postrun`. Re-exports `discover_paths`, `input_path_error`, and `resolve_jobs` from `clean_run`. |
 | `cli_progress.py` | Rich presentation leaf: the phase-1 `render_roster` (through `summary.results_table`, like every other table), the two live tables over a shared `_LiveTable` base — `ProgressDisplay` (phase-2 `clean`) and `UnitTable` (the post-run commands) — which owns the `rich.live.Live` lifecycle, the height-bounded windowing so terminal size and resize cannot strand or crop rows, the heartbeat, and the locking convention (`_table()` takes the lock, `_refresh()` must not: `threading.Lock` is not reentrant, and a test pins it with a lock that raises rather than hangs), leaving subclasses only their own `_table()`; and the `status` spinner for the single-process post-run phases (`verify`, `dedup`, `extract`, `diff`). Consumes `pipeline`'s typed progress messages and `summary`'s shared tier/duration/size formatters, so phases 2 and 3 cannot disagree about a boundary or a format. Every live block is disabled off a TTY. |
-| `verify/` | The `lintle verify` post-run auditor (own package): `records` (the `CleanedRecord` dataclass + cleaned-tree readers; epoch keys via the top-level `lintle.epoch`), `scan` (the shared cleaned-scan driver — the "no cleaned output" error, the stat-only fingerprint computed **once** per run, the live `UnitTable`, the `RECORD_BYTES` progress math and the sparse row refresh, and the per-stem finish/totals; a context manager that keeps the table live *after* the record loop, because both `verify` and `dedup` do their real work there and report it through the same summary label), `grouping` (the generic spill-to-disk `ExternalSorter` — parameterised by `key`/`encode`/`decode`, equal keys returned in add order — plus `record_key`, the one definition of a record's `(catalog, epoch_key)` group identity, and the `record_sorter()` adapter the contradiction, dedup and orbit passes stream through), `checks` (`revalidate` / `find_conflicts` — both routing the #158 same-epoch clash through the one `_is_clash` predicate `has_epoch_clash` also uses — / the `SourceAligner` byte-diff: a null object built via `SourceAligner.open`, inert when a stem has no source, whose `feed(rec, revalidated=...)` internalizes the revalidate-skip policy so `run`'s loop carries no aligner guards), `report` (`VerifyRule`, `Suspect`, and the `SuspectSink` (which owns the exit-code rule) — the second `ExternalSorter` adapter, streaming suspects to disk and rendering `suspects.jsonl` + `summary.{json,md}` at flat peak memory, byte-identical to its list renderers; #156. It pre-encodes each suspect to a `(sort_key, rendered_line)` pair on the way in, so the sorter carries the rendered bytes and the line is rendered exactly once — what the merge emits is necessarily what was tallied), a `collections.Counter`-based `epoch_distribution` record-density histogram (`{"YYYY-MM": count}` from each revalidated record's *normalized* instant (`epoch_dt`) — year-boundary rollovers bin into the January they truly belong to — a sibling of `checked` in `summary.json`, plus an `### Epoch distribution` section in `summary.md` — purely informational, never feeding `counts`/`hard`/`exit_code`), `__init__.run` (orchestration), and `orbit` (Increment 2 — the opt-in sampled `sgp4` orbit-consistency pass: adjacent-pair position residuals, soft `VRFY-ORBIT-OUTLIER` outliers, deterministic 0.1 km quantum; hard `VRFY-ORBIT-ERROR` for an element set `sgp4` rejects — unparseable — through sgp4 2.26 its parser was stricter than `tle.py` in two digit-or-space fields (line-1 element-set number, line-2 revolution number); **sgp4 2.27 accepts both**, closing that divergence from sgp4's side and retroactively vindicating #202's decision to keep `tle.py` permissive, so the `ValueError` catch is now version-independent defence rather than a fix for one known pair. A test asserts only that lintle *agrees* with the installed sgp4, whichever way it goes or unphysical (init codes 1–5, a pinned table a test ties to the installed `SGP4_ERRORS` registry so a future code is triaged, not silently soft); refined in #163 with regime-aware gap gates (GEO 7-day vs LEO/MEO 3-day), a windowed local-median threshold term, leave-one-out culprit isolation for lone interior spikes, a `--sensitivity {sensitive,strict}` dial, and dup-epoch stratified oversampling of the satellite sample). A pure *consumer* of `tle` (its sole validity authority), `repair` (`normalize_edges` / `is_content_free` — the clean path's edge-repair and droppable-line definitions, which the source-diff aligner has to undo and mirror exactly; `checks` imports them rather than restating them) and `term`. Note the direction: `verify ──▶ repair`, never the reverse — the wall bars `clean ──▶ sgp4`/`verify`, and `repair`'s own closure (`tle`, `categories`, `diagnostics`) stays `sgp4`-free, so this edge adds no cycle and is enforced from the clean-path side by `test_clean_path_closure_never_imports_sgp4_or_verify`, which seeds at `repair`. `orbit` is the package's **only** `sgp4` importer, lazily imported by `run` only under `--orbit` so the default path stays `sgp4`-free. |
+| `verify/` | The `lintle verify` post-run auditor (own package): `records` (the `CleanedRecord` dataclass + cleaned-tree readers; epoch keys via the top-level `lintle.epoch`), `scan` (the shared cleaned-scan driver — the "no cleaned output" error, the stat-only fingerprint computed **once** per run, the live `UnitTable`, the progress math over `tle.RECORD_BYTES` and the sparse row refresh, and the per-stem finish/totals; a context manager that keeps the table live *after* the record loop, because both `verify` and `dedup` do their real work there and report it through the same summary label), `grouping` (the generic spill-to-disk `ExternalSorter` — parameterised by `key`/`encode`/`decode`, equal keys returned in add order — plus `record_key`, the one definition of a record's `(catalog, epoch_key)` group identity, and the `record_sorter()` adapter the contradiction, dedup and orbit passes stream through), `checks` (`revalidate` / `find_conflicts` — both routing the #158 same-epoch clash through the one `_is_clash` predicate `has_epoch_clash` also uses — / the `SourceAligner` byte-diff: a null object built via `SourceAligner.open`, inert when a stem has no source, whose `feed(rec, revalidated=...)` internalizes the revalidate-skip policy so `run`'s loop carries no aligner guards), `report` (`VerifyRule`, `Suspect`, and the `SuspectSink` (which owns the exit-code rule) — the second `ExternalSorter` adapter, streaming suspects to disk and rendering `suspects.jsonl` + `summary.{json,md}` at flat peak memory, byte-identical to its list renderers; #156. It pre-encodes each suspect to a `(sort_key, rendered_line)` pair on the way in, so the sorter carries the rendered bytes and the line is rendered exactly once — what the merge emits is necessarily what was tallied), a `collections.Counter`-based `epoch_distribution` record-density histogram (`{"YYYY-MM": count}` from each revalidated record's *normalized* instant (`epoch_dt`) — year-boundary rollovers bin into the January they truly belong to — a sibling of `checked` in `summary.json`, plus an `### Epoch distribution` section in `summary.md` — purely informational, never feeding `counts`/`hard`/`exit_code`), `__init__.run` (orchestration), and `orbit` (Increment 2 — the opt-in sampled `sgp4` orbit-consistency pass: adjacent-pair position residuals, soft `VRFY-ORBIT-OUTLIER` outliers, deterministic 0.1 km quantum; hard `VRFY-ORBIT-ERROR` for an element set `sgp4` rejects — unparseable — through sgp4 2.26 its parser was stricter than `tle.py` in two digit-or-space fields (line-1 element-set number, line-2 revolution number); **sgp4 2.27 accepts both**, closing that divergence from sgp4's side and retroactively vindicating #202's decision to keep `tle.py` permissive, so the `ValueError` catch is now version-independent defence rather than a fix for one known pair. A test asserts only that lintle *agrees* with the installed sgp4, whichever way it goes or unphysical (init codes 1–5, a pinned table a test ties to the installed `SGP4_ERRORS` registry so a future code is triaged, not silently soft); refined in #163 with regime-aware gap gates (GEO 7-day vs LEO/MEO 3-day), a windowed local-median threshold term, leave-one-out culprit isolation for lone interior spikes, a `--sensitivity {sensitive,strict}` dial, and dup-epoch stratified oversampling of the satellite sample). A pure *consumer* of `tle` (its sole validity authority), `repair` (`normalize_edges` / `is_content_free` — the clean path's edge-repair and droppable-line definitions, which the source-diff aligner has to undo and mirror exactly; `checks` imports them rather than restating them) and `term`. Note the direction: `verify ──▶ repair`, never the reverse — the wall bars `clean ──▶ sgp4`/`verify`, and `repair`'s own closure (`tle`, `categories`, `diagnostics`) stays `sgp4`-free, so this edge adds no cycle and is enforced from the clean-path side by `test_clean_path_closure_never_imports_sgp4_or_verify`, which seeds at `repair`. `orbit` is the package's **only** `sgp4` importer, lazily imported by `run` only under `--orbit` so the default path stays `sgp4`-free. |
 | `dedup.py` | The `lintle dedup` pass: reads `01-cleaned/` (never mutating it), excludes hard suspects from a prior `verify` run's `suspects.jsonl`, groups by `(catalog, epoch)` through `verify`'s `ExternalSorter`, and writes `<out-dir>/05-dedup/{import.txt,notes.jsonl,manifest.jsonl,summary.json}` — one card per group, the latest re-issue kept, benign re-issues (including refined orbits under a new element-set) collapsed and genuine same-element-set contradictions kept-latest-but-flagged. A group whose kept record cannot be usably imported — a corrupt catalog field (`catalog == -1`; Alpha-5 ids decode normally since #203 and import like any other satellite), an unparseable epoch, or non-ASCII bytes from the reader's tolerant decode — is skipped-and-reported: one `DEDUP-UNUSABLE-RECORD` note in `notes.*.jsonl`, an `unusable_records` tally in `summary.json`, a mention in the verdict, never an exit-code change — the reader's "a broken cleaned line is a finding, not a crash" policy upheld at the write seam, so a `catalog=-1` record can never become record 0 of the import set (which poisoned every later `extract`). Reuses `verify.checks.orbital_state`/`element_set` and the shared `has_epoch_clash` #158 predicate (one definition of "same orbit" / "latest" / "same-epoch clash" — #164). Also streams each kept card's catalog/epoch/element-set into `history.analyze_epochs`, flushing one `manifest.jsonl` row per satellite on each catalog boundary (a single plain file, never chunked — see §6), and stores a stat-only `cleaned_fingerprint` of `01-cleaned/` plus a `gap_silent_satellites` tally (rows below `history.MIN_GAP_RECORDS`) in `summary.json` (`schema_version "2"` since #199 — normalized epoch keys changed group identities and sort order at year boundaries) for `extract`'s staleness check. Constant memory; deterministic bytes. |
-| `extract.py` | The `lintle extract` pass: reads a prior `dedup` run's sorted fixed-width `import.*` chunk set (140 bytes/record — guarded, never assumed; a run-start preflight validates the whole set once — contiguous chunk indices, whole records, parseable boundary catalogs in global sort order, plus a single tolerant read of `05-dedup/summary.json` (absent/corrupt → null `source` fields, threaded into every sidecar) — so every precondition failure is exit 2 with nothing written, never a post-commit crash that rolls back a prior run's good pair; span copies raise if a chunk shrinks mid-read rather than spinning on a zero-length read) and binary-searches one catalog's contiguous run into `<dest>/<id>.txt` (verbatim byte slice, epoch-ascending) plus a deterministic `<id>.json` stats sidecar (schema v2: median spacing, the 10 largest reportable gaps — delta > 10× the satellite's median spacing, via the shared `history.analyze_epochs` — and a tri-state quarantine flag from `03-report/broken-noradids.ndjson`); warns and, on a TTY, asks y/n before exporting a gappy or quarantine-affected history (non-TTY: warn + proceed; decline = skip, not an error), where `<dest>` defaults to `<out-dir>/06-extract` (with its own README) and only an explicit `--dest` overrides it, undecorated. Also recomputes `verify.records.cleaned_fingerprint` at run start and warns (never fails) when it disagrees with the one `dedup` stored in `summary.json` — `01-cleaned/` drifted since that `dedup` run. Read-only, local, no index artifact; reuses `verify`'s `catalog_of`/`element_set` (epoch/gap math now behind `history.py`) so catalog, epoch, and gap definitions each stay singular. |
+| `extract.py` | The `lintle extract` pass: reads a prior `dedup` run's sorted fixed-width `import.*` chunk set (`tle.RECORD_BYTES`, 140 bytes/record — guarded, never assumed; a run-start preflight validates the whole set once — contiguous chunk indices, whole records, parseable boundary catalogs in global sort order, plus a single tolerant read of `05-dedup/summary.json` (absent/corrupt → null `source` fields, threaded into every sidecar) — so every precondition failure is exit 2 with nothing written, never a post-commit crash that rolls back a prior run's good pair; span copies raise if a chunk shrinks mid-read rather than spinning on a zero-length read) and binary-searches one catalog's contiguous run into `<dest>/<id>.txt` (verbatim byte slice, epoch-ascending) plus a deterministic `<id>.json` stats sidecar (schema v2: median spacing, the 10 largest reportable gaps — delta > 10× the satellite's median spacing, via the shared `history.analyze_epochs` — and a tri-state quarantine flag from `03-report/broken-noradids.ndjson`); warns and, on a TTY, asks y/n before exporting a gappy or quarantine-affected history (non-TTY: warn + proceed; decline = skip, not an error), where `<dest>` defaults to `<out-dir>/06-extract` (with its own README) and only an explicit `--dest` overrides it, undecorated. Also recomputes `verify.records.cleaned_fingerprint` at run start and warns (never fails) when it disagrees with the one `dedup` stored in `summary.json` — `01-cleaned/` drifted since that `dedup` run. Read-only, local, no index artifact; reuses `verify`'s `catalog_of`/`element_set` (epoch/gap math now behind `history.py`) so catalog, epoch, and gap definitions each stay singular. |
 | `epoch.py` | The single definition of a record's moment in time (#199): `parse_epoch`/`epoch_key`/`epoch_dt`/`iso` over one private normalizer. `tle.py` accepts day-of-year anywhere in `(0, 367)` with no leap-year logic (space-track ships real rollover records), so this module rolls day 366.x of a non-leap year into the next January and day 0.x into the prior December — on the *decimal string*, never float subtraction, so equal instants produce bit-equal (`repr()`-identical) keys and in-range keys are bit-identical to the raw-column formula. Raises `ValueError` on garbage (dedup's unusable-record seam and verify's revalidate depend on it). Stdlib-only, enforced by an import-graph test leg. |
-| `history.py` | Pure history reduction shared by `extract` (the `<id>.json` sidecar) and `dedup` (`manifest.jsonl`): `analyze_epochs(epochs, elsets) -> HistoryStats` given one satellite's epoch datetimes and element-set numbers in stream order — count, span, median spacing, and the `GAPS_CAP` (10) largest reportable gaps. A gap is reportable when a delta exceeds `GAP_FACTOR` (10) × `median_low` of the deltas — the *reported* `median_spacing_days` stays the interpolated `statistics.median`, but the *threshold* uses `median_low` so the n=3 case is reachable (#199's dead zone: with 2 deltas, `d > 10·(a+d)/2` was algebraically impossible). Below `MIN_GAP_RECORDS` (3) gap analysis is definitionally silent. Re-exports `lintle.epoch`'s `epoch_dt`/`iso`. No I/O, no `sgp4`; imports only stdlib + `lintle.epoch`. Lifted out of `extract._analyze` so the two callers cannot compute divergent numbers for the same satellite. |
+| `history.py` | Pure history reduction shared by `extract` (the `<id>.json` sidecar) and `dedup` (`manifest.jsonl`): `analyze_epochs(epochs, elsets) -> HistoryStats` given one satellite's epoch datetimes and element-set numbers in stream order — count, `span_days` (computed once here; 0.0 for an empty or single-record history), median spacing, and the `GAPS_CAP` (10) largest reportable gaps. A gap is reportable when a delta exceeds `GAP_FACTOR` (10) × `median_low` of the deltas — the *reported* `median_spacing_days` stays the interpolated `statistics.median`, but the *threshold* uses `median_low` so the n=3 case is reachable (#199's dead zone: with 2 deltas, `d > 10·(a+d)/2` was algebraically impossible). Below `MIN_GAP_RECORDS` (3) gap analysis is definitionally silent. `stats_row(catalog, hs)` renders the eight keys both artifacts emit (`norad_id`, `records`, `first_epoch`, `last_epoch`, `span_days`, `median_spacing_days`, `largest_gap_days`, `gap_count`) with the one round-to-6-places/null policy, in the manifest's key order: `dedup` serializes it as the row, `extract` spreads it into the `sort_keys` sidecar. Re-exports `lintle.epoch`'s `epoch_dt`/`iso`. No I/O, no `sgp4`; imports only stdlib + `lintle.epoch`. Lifted out of `extract._analyze` so the two callers cannot compute divergent numbers for the same satellite. |
 | `config.py` | Optional `./.lintle.json` project config: stdlib-JSON `load`/`save` of the two remembered keys (`source`, `output`). Never an authority over an explicit CLI arg. No internal deps. |
 | `wizard.py` | The interactive rich menu shown when `lintle` runs with no subcommand on a TTY (configure / clean / verify / report / quit). A thin front-end that builds an argv and calls `cli.main`, reimplementing no orchestration; imports `config` + `term`. |
 
@@ -133,9 +136,9 @@ the reverse), so the structured writers and the renderers stay acyclic.
 
 **`verify/` and the wizard stay acyclic too.** The `verify/` package flows one way —
 `__init__ ──▶ {checks, grouping, records, report}`, `checks ──▶ tle` + `repair` (for `normalize_edges`/`is_content_free`) + `records` + `report` + `grouping` (for `record_key`), `report ──▶ grouping` (for the shared `ExternalSorter`),
-`grouping ──▶ records ──▶ lintle.epoch` (the top-level stdlib-only leaf), `scan ──▶ records` (+ `cli_progress`/`summary`/`term` for the live table), with `records` reaching back only to `__init__`'s
+`grouping ──▶ records ──▶ lintle.epoch` (the top-level stdlib-only leaf), `scan ──▶ records` + `tle` (for `RECORD_BYTES`) (+ `cli_progress`/`summary`/`term` for the live table), with `records` reaching back only to `__init__`'s
 output-naming constants — and `cli ──▶ verify`, never the reverse. The clean/validate/repair
-path (`pipeline`, `repair`, `tle`, `cli`'s clean path) never imports `lintle.verify` or
+path (`pipeline`, `repair`, `tle`, `clean_run`) never imports `lintle.verify` or
 `sgp4`, so the auditor can never become a second validity definition; an import-graph test
 enforces the wall (see §7). `dedup.py` is a second read-only consumer of the same package —
 `cli ──▶ dedup ──▶ verify.{checks, grouping, scan}` (+ `term`), one-way, and equally barred
@@ -144,7 +147,7 @@ rather than spawning a divergent second one. `dedup.py` also imports `history.py
 gap/median reducer) to build `manifest.jsonl` — a fourth acyclic leaf, no new edge back into
 `verify` or the clean path. `extract.py` is a third read-only consumer, one hop further
 downstream — `cli ──▶ extract ──▶ dedup` (naming constants only) `+ verify.{checks, records}`
-`+ history` (+ `chunking`, `fsutil`, `term`), also one-way and lazily dispatched, also barred
+`+ history` `+ tle` (for `RECORD_BYTES`) (+ `chunking`, `fsutil`, `term`), also one-way and lazily dispatched, also barred
 from the clean path, and also equally barred from ever reaching `sgp4`. Epoch parsing lives in
 the **top-level, stdlib-only `lintle.epoch`** leaf (#199 — it moved out of `verify/` so one
 definition is importable from anywhere, including, one day, `tle.py`, without crossing the
@@ -165,7 +168,7 @@ named from here by its writer in `output_artifacts`, its reader in `diff`, and t
 scrub list in `run_planning`), `CLEANED_DIRNAME`, `BROKEN_DIRNAME`, and `SHARDS_DIRNAME` live
 in `lintle/__init__.py` —
 the single source of truth for the naming convention. `pipeline._clean_output_paths`,
-`resume.output_sizes`, `cli.discover_paths`, and `report_writers.concat_findings_shards`
+`resume.output_sizes`, `clean_run.discover_paths`, and `report_writers.concat_findings_shards`
 all import them from there rather than re-encoding the convention.
 
 ---
@@ -236,9 +239,9 @@ checksum digit has slid left into a data field and a freshly-appended checksum w
 wrong data as clean (issue #82). Because the two cases are indistinguishable from the bytes
 alone, `clean` **quarantines** a checksumless line by default (principle #2 — when in doubt,
 quarantine). The `--reconstruct-checksum` flag opts in to the recompute for corpora where
-dropped checksums are known to be the cause; it is threaded through `cli → pipeline → repair`
-and is part of the resume run-identity, so flipping it makes an in-progress run re-process
-rather than fold mismatched outputs together.
+dropped checksums are known to be the cause; it is threaded through
+`cli → clean_run → pipeline → repair` and is part of the resume run-identity, so flipping it
+makes an in-progress run re-process rather than fold mismatched outputs together.
 
 ### The five fix classes
 
@@ -542,7 +545,10 @@ records, and the command's own result columns — hard/soft suspects for `verify
 read and hard-suspect exclusions for `dedup`), and the finished table is the results view.
 The stages that follow the per-stem loop — the contradiction pass, the optional orbit
 pass, the write — report themselves by relabelling the pinned summary row, so they need
-no spinner and print no line; `verify` rewrites every row's suspect columns before the
+no spinner and print no line on a TTY. Off a TTY the same degradation as `clean` applies
+(#221): one plain line per finished stem and one per phase relabel — the callers'
+throttled relabels double as a piped log's heartbeats — so a redirected run is
+distinguishable from a hung one; `verify` rewrites every row's suspect columns before the
 frame freezes, since contradiction and orbit findings are attributed to their stems only
 after the stream. The verdict line prints after the table closes, so it lands under the
 results rather than above a live region. Per-stem progress is exact rather than estimated:
@@ -579,6 +585,10 @@ bounds so no column reflows mid-run.
 | `129` | Terminated by `SIGHUP` (128 + 1). |
 | `130` | Interrupted by `SIGINT` / Ctrl-C (128 + 2). |
 | `143` | Terminated by `SIGTERM` (128 + 15). |
+
+When more than one applies to a `clean` run, `clean_run.join_exit_code` picks one in this
+order: a preflight plan verdict, an operational error (`2`), an interrupt (`128 + signo`), a
+failed file (`2`), then the quality gate (`0`/`1`).
 
 Ctrl-C is a first-class exit for **every** subcommand, not just `clean`: `cli.main` wraps the
 whole dispatch in a `KeyboardInterrupt` backstop that prints one `cancelled.` line and returns
@@ -710,25 +720,27 @@ This stream stayed `"1"` through the envelope's `"2"` and `"3"` bumps. Verified 
 
 ### The `.broken.txt` sidecar
 
-Byte-faithful quarantine catalog, one per input file. A three-line ASCII header (title, source
-+ timestamp + tool version, `N quarantined of M entries`) followed by one entry per quarantined
-record. Each entry is a header line citing the primary diagnostic (`[index] source line(s) N -
-rule: <id> (<tier>) col <range> observed=... expected=... - <note>`), any related diagnostics
-on `    and:` continuation lines, then the **original raw bytes** of the offending line(s)
-verbatim. Verified:
+Byte-faithful quarantine catalog, one per input file. A two-line ASCII header (title, source +
+tool version) followed by one entry per quarantined record. The header carries **no wall-clock
+stamp**: two runs over the same input write byte-identical sidecars, with any `--jobs` value
+and across `--resume`. The run stamp lives once in `report.json`'s `run.timestamp`, which `report.md`
+repeats (issue #223). Each entry is a header line citing the primary diagnostic (`[index] source
+line(s) N - rule: <id> (<tier>) col <range> observed=... expected=... - <note>`), any related
+diagnostics on `    and:` continuation lines, then the **original raw bytes** of the offending
+line(s) verbatim. Verified:
 
 ```
 # tle_demo.broken.txt - quarantined records
-# source: tle_demo.txt | generated: 2026-05-31T15:35:02Z | lintle 0.3.0
-# 1 quarantined of 2 entries
+# source: tle_demo.txt | lintle 0.14.1
 
 [1] source lines 3-4 - rule: TLE-CHK-001 (tier-1) col 69 observed='0' expected='7'
 1 25544U 98067A   08264.51782528 -.00002182  00000-0 -11606-4 0  2920
 2 25544  51.6416 247.4627 0006703 130.5360 325.0288 15.72125391563537
 ```
 
-The `M entries` denominator is `paired_records + orphan_entries`. The full catalog is streamed
-to disk regardless of the in-memory sample cap, so `.broken.txt` is never truncated.
+The per-file quarantine counts live in `report.json`/`report.md`, not in the header: a count
+known only at end-of-stream cannot lead the first chunk. The full catalog is streamed to disk
+regardless of the in-memory sample cap, so `.broken.txt` is never truncated.
 
 ### `broken-noradids.ndjson`
 

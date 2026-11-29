@@ -4,6 +4,66 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.14.2] - 2026-11-29
+
+### Changed
+
+- **Dev toolchain: ruff 0.17.** The dev pin moves to `ruff>=0.17,<0.18` (a `0.x` minor is a
+  major under the pinning rule, so the old `>=0.15,<0.17` range spanned two of them). The
+  lock holds ruff 0.17.6, pytest 9.2.0 and hypothesis 6.170.17, inside their ranges. It also
+  takes humanize 4.17.0; the declared runtime range `humanize>=4,<5` is unchanged. CI installs
+  uv with `astral-sh/setup-uv` 10.4.0. The verification chain is green on the new versions.
+- **`history` finishes the reduction its two callers shared.** `HistoryStats.span_days` is
+  now computed once in `analyze_epochs`, with the empty-history guard (0.0) that `dedup` had
+  and `extract` lacked. A new `history.stats_row(catalog, hs)` renders the eight keys the dedup
+  `manifest.jsonl` row and the extract `<id>.json` sidecar both emit, so a field added to one
+  can no longer be missing from the other. `RECORD_BYTES` (140) moves from its two homes,
+  `verify/scan.py` and `extract.py`, to `tle.py` as `2 * (LINE_LENGTH + 1)`; `tle.py` stays a
+  pure leaf, so no new edge crosses the `sgp4`/verify wall. No output bytes change.
+  Closes #228.
+- **The `clean` orchestration has a module of its own: `clean_run.py`.** The clean tail of
+  `cli._dispatch` and `_finalize_run` moved there verbatim behind `clean_run.run(args) -> int`;
+  `cli` now only parses, applies the stored config, and dispatches. The five exit-code sources
+  join in one pure `clean_run.join_exit_code` (plan verdict → operational error `2` → interrupt
+  `128+signo` → failed file `2` → quarantine gate), table-tested directly. No behaviour change:
+  same exit codes, outputs, and messages; `cli.discover_paths`, `cli.input_path_error`, and
+  `cli.resolve_jobs` stay importable from `cli`. Closes #226.
+- **The checkpoint write side has one owner: `resume.CheckpointSession`.** `worker_pool` ran a
+  four-call ritual per completed file (`output_sizes` → `CompletedEntry` → `build_checkpoint` →
+  `write_checkpoint`) and mutated `plan.completed` on the side. `clean_run` now opens one
+  session per run (`open` → `record(path, stats)` → `delete`) and passes it to the pool, which
+  makes one `session.record` call per file and no longer imports `resume` or `report`. The
+  summary builder is injected at `open` (`report.summary_dict`), so `resume` still never imports
+  `report`. The checkpoint bytes are unchanged, pinned by a regression test against the old
+  path. The read side in `run_planning` is unchanged. Closes #227.
+
+### Fixed
+
+- **`verify`/`dedup` now report progress off a TTY.** A piped or redirected run printed the
+  roster, then nothing until the results table — 2 h of indistinguishable-from-hung silence
+  on the full corpus. `UnitTable` now emits one plain line per finished stem and one per
+  phase relabel (the callers' throttled relabels double as heartbeat lines), through the
+  same off-TTY policy `clean`'s per-file lines already used, now shared as
+  `_LiveTable._plain_line`. Closes #221.
+
+- **The `.broken.txt` sidecar is now byte-deterministic.** Its header carried a wall-clock
+  `generated:` stamp, read inside each worker, so two runs over the same input — or the
+  workers of one `--jobs N` run — wrote different bytes. The header is now
+  `# source: <name> | lintle <version>`. The run stamp lives only in `report.json`'s
+  `run.timestamp`, and `report.md` now repeats that same stamp instead of reading its own
+  clock. The output-freeze test no longer masks timestamps under `02-broken/`, so a
+  reintroduced clock fails it. Closes #223.
+
+- **`extract --dest ""` now honours the explicit empty dest.** The dest default resolved by
+  truthiness (`args.dest or …`) while the README rule resolved by identity
+  (`args.dest is None`), so an explicitly-passed empty dest silently wrote into the default
+  `06-extract` without its README. Both now test `is None`, per `cli.py`'s own
+  identity-not-truthiness rule. Part of #229.
+- **Doc drift**: `verify/checks.py`'s module docstring no longer claims the source-diff never
+  calls `repair.py` — since the edge-repair unification it deliberately calls
+  `repair.normalize_edges` / `repair.is_content_free` as the one definition of an edge repair;
+  `epoch.iso()` gained its missing docstring. Part of #229.
+
 ## [0.14.1] - 2026-08-08
 
 ### Fixed
