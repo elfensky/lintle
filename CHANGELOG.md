@@ -4,14 +4,15 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.14.2] - 2026-11-29
 
 ### Changed
 
 - **Dev toolchain: ruff 0.17.** The dev pin moves to `ruff>=0.17,<0.18` (a `0.x` minor is a
-  major under the pinning rule, so the old `>=0.15,<0.17` range spanned two of them). pytest
-  9.2.0 and hypothesis 6.170.12 ride along inside their existing ranges. No runtime
-  dependency changed; the verification chain is green on the new versions.
+  major under the pinning rule, so the old `>=0.15,<0.17` range spanned two of them). The
+  lock holds ruff 0.17.6, pytest 9.2.0 and hypothesis 6.170.17, inside their ranges. It also
+  takes humanize 4.17.0; the declared runtime range `humanize>=4,<5` is unchanged. CI installs
+  uv with `astral-sh/setup-uv` 10.4.0. The verification chain is green on the new versions.
 - **`history` finishes the reduction its two callers shared.** `HistoryStats.span_days` is
   now computed once in `analyze_epochs`, with the empty-history guard (0.0) that `dedup` had
   and `extract` lacked. A new `history.stats_row(catalog, hs)` renders the eight keys the dedup
